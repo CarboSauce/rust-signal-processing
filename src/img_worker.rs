@@ -1,6 +1,8 @@
 use crate::AppWindow;
+use kornia_image::{Image as KorniaImage, ImageSize};
+use kornia_imgproc::features::OrbDetector;
 use plotters::prelude::*;
-use slint::{ComponentHandle, Image, Rgba8Pixel, SharedPixelBuffer};
+use slint::{Image, Rgba8Pixel, SharedPixelBuffer};
 use std::sync::mpsc::{self, Sender};
 use std::thread;
 
@@ -296,7 +298,97 @@ fn calculate_blp(input: PixelBuffer) -> Option<PixelBuffer> {
     Some(output)
 }
 
+use kornia_imgproc::draw::{draw_line, draw_polygon};
+
+fn calculate_orb(input: PixelBuffer) -> Option<PixelBuffer> {
+    let width = input.width();
+    let height = input.height();
+    if width < 32 || height < 32 {
+        return None;
+    }
+
+    let size = ImageSize {
+        width: width as usize,
+        height: height as usize,
+    };
+
+    // 1. Convert RGBA input to 1-channel grayscale for ORB
+    let gray: Vec<u8> = input
+        .as_slice()
+        .iter()
+        .map(|p| ((77u32 * p.r as u32 + 150u32 * p.g as u32 + 29u32 * p.b as u32 + 128) >> 8) as u8)
+        .collect();
+
+    let gray_image = KorniaImage::<u8, 1>::new(size, gray).ok()?;
+
+    let detector = OrbDetector {
+        n_keypoints: 800,
+        ..Default::default()
+    };
+    let features = detector.detect_and_extract_u8(&gray_image).ok()?;
+
+    // 2. Copy input RGBA pixels into a flat u8 Vec for KorniaImage<u8, 4>
+    let mut rgba_bytes = Vec::with_capacity((width * height * 4) as usize);
+    for p in input.as_slice() {
+        rgba_bytes.extend_from_slice(&[p.r, p.g, p.b, p.a]);
+    }
+
+    let mut draw_img = KorniaImage::<u8, 4>::new(size, rgba_bytes).ok()?;
+
+    let red = [255, 40, 40, 255];
+    let yellow = [255, 230, 0, 255];
+
+    // Precomputed unit octagon offsets for radius = 4 (avoids trig per keypoint)
+    const RING_OFFSETS: [(i64, i64); 8] = [
+        (4, 0),
+        (3, 3),
+        (0, 4),
+        (-3, 3),
+        (-4, 0),
+        (-3, -3),
+        (0, -4),
+        (3, -3),
+    ];
+
+    // 3. Draw keypoints and orientations using kornia::imgproc::draw
+    for (point, angle) in features
+        .keypoints_xy
+        .iter()
+        .zip(features.orientations.iter())
+    {
+        let x = point[0].round() as i64;
+        let y = point[1].round() as i64;
+
+        // Build the ring vertices around (x, y) and draw with draw_polygon
+        let ring: Vec<(i64, i64)> = RING_OFFSETS
+            .iter()
+            .map(|&(dx, dy)| (x + dx, y + dy))
+            .collect();
+        draw_polygon(&mut draw_img, &ring, red, 1);
+
+        // Draw the orientation line
+        let end_x = x + (angle.cos() * 11.0).round() as i64;
+        let end_y = y + (angle.sin() * 11.0).round() as i64;
+        draw_line(&mut draw_img, (x, y), (end_x, end_y), yellow, 1);
+    }
+
+    // 4. Write the drawn bytes back into a SharedPixelBuffer
+    let mut output = SharedPixelBuffer::<Rgba8Pixel>::new(width, height);
+    let dst = output.make_mut_slice();
+    for (dst_pixel, chunk) in dst.iter_mut().zip(draw_img.as_slice().chunks_exact(4)) {
+        *dst_pixel = Rgba8Pixel {
+            r: chunk[0],
+            g: chunk[1],
+            b: chunk[2],
+            a: chunk[3],
+        };
+    }
+
+    Some(output)
+}
+
 enum ImageJob {
+    Orb(PixelBuffer),
     Blp(PixelBuffer),
     Histogram(PixelBuffer),
     KMeans {
@@ -321,6 +413,14 @@ impl ImgWorker {
                 // This loop runs for the lifetime of the worker.
                 while let Ok(job) = receiver.recv() {
                     match job {
+                        ImageJob::Orb(image) => {
+                            if let Some(result) = calculate_orb(image) {
+                                let _ = ui.upgrade_in_event_loop(move |ui| {
+                                    ui.set_orb_image(Image::from_rgba8(result));
+                                });
+                            }
+                        }
+
                         ImageJob::Blp(image) => {
                             if let Some(result) = calculate_blp(image) {
                                 let _ = ui.upgrade_in_event_loop(move |ui| {
@@ -355,6 +455,10 @@ impl ImgWorker {
             .expect("Failed to start image processing worker");
 
         Self { sender }
+    }
+
+    pub fn calculate_orb(&self, image: PixelBuffer) {
+        self.send(ImageJob::Orb(image));
     }
 
     pub fn calculate_blp(&self, image: PixelBuffer) {

@@ -347,11 +347,59 @@ component KMeansPage inherits VerticalBox {
     }
 }
 
+component OrbPage inherits VerticalBox {
+    in-out property original-image <=> original.source;
+    in-out property orb-image <=> orb-img.source;
+
+    callback calculate-orb(image);
+
+    HorizontalBox {
+        alignment: center;
+
+        Button {
+            text: "Detect ORB features";
+            clicked => {
+                calculate-orb(original-image);
+            }
+        }
+    }
+
+    HorizontalBox {
+        spacing: 20px;
+
+        VerticalBox {
+            Text {
+                text: "Original Image";
+                font-size: 20px;
+                horizontal-alignment: center;
+            }
+
+            original := Image {
+                image-fit: contain;
+                vertical-stretch: 1;
+            }
+        }
+
+        VerticalBox {
+            Text {
+                text: "ORB Features";
+                font-size: 20px;
+                horizontal-alignment: center;
+            }
+
+            orb-img := Image {
+                image-fit: contain;
+                vertical-stretch: 1;
+            }
+        }
+    }
+}
 
 export enum WindowState {
     PixelInfo,
     BinaryLocalPattern,
     KMeans,
+    Orb,
 }
 
 export component AppWindow inherits Window {
@@ -360,12 +408,14 @@ export component AppWindow inherits Window {
     in-out property <image> hist-image;
     in-out property <image> blp-image;
     in-out property <image> kmeans-image;
+    in-out property <image> orb-image;
     callback calculate-data(Area);
     callback calculate-blp(image);
     callback calculate-kmeans(image, int, int);
     callback calculate-histogram(image);
     callback save-histogram(image);
     callback file-open();
+    callback calculate-orb(image);
     title: "Rust signal processing examples";
     preferred-width: 800px;
     preferred-height: 600px;
@@ -390,6 +440,13 @@ export component AppWindow inherits Window {
                 title: "K-Means";
                 activated => {
                     state = WindowState.KMeans;
+                }
+            }
+
+            MenuItem {
+                title: "ORB";
+                activated => {
+                    state = WindowState.Orb;
                 }
             }
         }
@@ -422,6 +479,11 @@ export component AppWindow inherits Window {
             calculate-blp(img) => calculate-blp(img);
             calculate-histogram(img) => calculate-histogram(img);
             save-histogram(img) => save-histogram(img);
+        }
+        if (state == WindowState.Orb): OrbPage {
+            original-image: root.original-image;
+            orb-image: root.orb-image;
+            calculate-orb(img) => calculate-orb(img);
         }
     }
 }

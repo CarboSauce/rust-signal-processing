@@ -184,7 +184,101 @@ fn calculate_image(area: Area, img: slint::Image) -> Option<ImageCalculatedData>
     })
 }
 
-fn main() -> Result<(), Box<dyn Error>> {
+use serde::Serialize;
+
+#[derive(Serialize)]
+struct HistogramData {
+    format_version: u32,
+    source: String,
+    width: u32,
+    height: u32,
+    pixel_count: u64,
+    histogram: ColorHistograms,
+}
+
+#[derive(Serialize)]
+struct ColorHistograms {
+    red: Vec<u64>,
+    green: Vec<u64>,
+    blue: Vec<u64>,
+}
+
+use std::fs::File;
+use std::io::BufWriter;
+use std::path::PathBuf;
+
+fn run_histograms(paths: Vec<PathBuf>) -> Result<(), Box<dyn Error>> {
+    if paths.len() < 2 {
+        return Err("Provide at least one input image and an output directory".into());
+    }
+
+    let mut paths = paths;
+    let output_dir = paths.pop().unwrap();
+
+    std::fs::create_dir_all(&output_dir)?;
+
+    for input_path in paths {
+        println!("Processing: {}", input_path.display());
+
+        let image = image::open(&input_path)?.to_rgba8();
+        let (width, height) = image.dimensions();
+
+        let mut red = vec![0u64; 256];
+        let mut green = vec![0u64; 256];
+        let mut blue = vec![0u64; 256];
+
+        // Calculate RGB histograms.
+        for pixel in image.pixels() {
+            red[pixel[0] as usize] += 1;
+            green[pixel[1] as usize] += 1;
+            blue[pixel[2] as usize] += 1;
+        }
+
+        let data = HistogramData {
+            format_version: 1,
+            source: input_path
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .to_string(),
+            width,
+            height,
+            pixel_count: width as u64 * height as u64,
+            histogram: ColorHistograms { red, green, blue },
+        };
+
+        let name = input_path.file_stem().unwrap_or_default().to_string_lossy();
+
+        let output_path = output_dir.join(format!("{}_hist.json", name));
+
+        let file = File::create(&output_path)?;
+        let writer = BufWriter::new(file);
+
+        serde_json::to_writer_pretty(writer, &data)?;
+
+        println!("Saved: {}", output_path.display());
+    }
+
+    println!("All histograms generated!");
+
+    Ok(())
+}
+use clap::Parser;
+
+#[derive(Parser, Debug)]
+#[command(name = "image-processor")]
+#[command(about = "Image processing application")]
+struct Args {
+    /// Calculate histograms for all supplied images
+    #[arg(long)]
+    hist: bool,
+
+    /// Input image files followed by the output directory
+    #[arg(value_name = "PATH", num_args = 0..)]
+    paths: Vec<PathBuf>,
+}
+
+fn run_gui() -> Result<(), Box<dyn Error>> {
     let ui = AppWindow::new()?;
     let ui_handle = ui.as_weak();
     ui.on_file_open(move || {
@@ -241,6 +335,13 @@ fn main() -> Result<(), Box<dyn Error>> {
         }
     });
 
+    let orb_worker = worker.clone();
+    ui.on_calculate_orb(move |img| {
+        if let Some(buffer) = img.to_rgba8() {
+            orb_worker.calculate_orb(buffer);
+        }
+    });
+
     ui.on_save_histogram(move |img| match save_image(img) {
         Err(ImageSaveError::Conversion(err)) => {
             let dialog = ErrorDialog::new().unwrap();
@@ -260,6 +361,17 @@ fn main() -> Result<(), Box<dyn Error>> {
     });
 
     ui.run()?;
+
+    Ok(())
+}
+fn main() -> Result<(), Box<dyn Error>> {
+    let args = Args::parse();
+
+    if args.hist {
+        run_histograms(args.paths)?;
+    } else {
+        run_gui()?;
+    }
 
     Ok(())
 }
