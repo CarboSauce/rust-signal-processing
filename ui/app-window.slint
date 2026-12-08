@@ -348,49 +348,94 @@ component KMeansPage inherits VerticalBox {
 }
 
 component OrbPage inherits VerticalBox {
-    in-out property original-image <=> original.source;
+    in-out property orb-image-a <=> img-a.source;
+    in-out property orb-image-b <=> img-b.source;
     in-out property orb-image <=> orb-img.source;
+    in-out property <string> orb-match-info;
 
-    callback calculate-orb(image);
+    callback load-orb-image-a();
+    callback load-orb-image-b();
+    callback calculate-orb(image, image);
 
     HorizontalBox {
         alignment: center;
+        spacing: 12px;
+        vertical-stretch: 0;
 
         Button {
-            text: "Detect ORB features";
+            text: "Load Image A";
             clicked => {
-                calculate-orb(original-image);
+                load-orb-image-a();
             }
+        }
+
+        Button {
+            text: "Load Image B";
+            clicked => {
+                load-orb-image-b();
+            }
+        }
+
+        Button {
+            text: "Compare ORB Features";
+            clicked => {
+                calculate-orb(orb-image-a, orb-image-b);
+            }
+        }
+
+        Text {
+            text: root.orb-match-info;
+            vertical-alignment: center;
         }
     }
 
     HorizontalBox {
         spacing: 20px;
+        vertical-stretch: 1;
 
         VerticalBox {
+            horizontal-stretch: 1;
+
             Text {
-                text: "Original Image";
-                font-size: 20px;
+                text: "Image A";
+                font-size: 18px;
                 horizontal-alignment: center;
             }
 
-            original := Image {
+            img-a := Image {
                 image-fit: contain;
                 vertical-stretch: 1;
             }
         }
 
         VerticalBox {
+            horizontal-stretch: 1;
+
             Text {
-                text: "ORB Features";
-                font-size: 20px;
+                text: "Image B";
+                font-size: 18px;
                 horizontal-alignment: center;
             }
 
-            orb-img := Image {
+            img-b := Image {
                 image-fit: contain;
                 vertical-stretch: 1;
             }
+        }
+    }
+
+    VerticalBox {
+        vertical-stretch: 2;
+
+        Text {
+            text: "ORB Feature Matches";
+            font-size: 18px;
+            horizontal-alignment: center;
+        }
+
+        orb-img := Image {
+            image-fit: contain;
+            vertical-stretch: 1;
         }
     }
 }
@@ -408,14 +453,19 @@ export component AppWindow inherits Window {
     in-out property <image> hist-image;
     in-out property <image> blp-image;
     in-out property <image> kmeans-image;
+    in-out property <image> orb-image-a;
+    in-out property <image> orb-image-b;
     in-out property <image> orb-image;
+    in-out property <string> orb-match-info: "Load Image A and Image B to compare ORB features";
     callback calculate-data(Area);
     callback calculate-blp(image);
     callback calculate-kmeans(image, int, int);
     callback calculate-histogram(image);
     callback save-histogram(image);
     callback file-open();
-    callback calculate-orb(image);
+    callback load-orb-image-a();
+    callback load-orb-image-b();
+    callback calculate-orb(image, image);
     title: "Rust signal processing examples";
     preferred-width: 800px;
     preferred-height: 600px;
@@ -481,9 +531,13 @@ export component AppWindow inherits Window {
             save-histogram(img) => save-histogram(img);
         }
         if (state == WindowState.Orb): OrbPage {
-            original-image: root.original-image;
+            orb-image-a: root.orb-image-a;
+            orb-image-b: root.orb-image-b;
             orb-image: root.orb-image;
-            calculate-orb(img) => calculate-orb(img);
+            orb-match-info: root.orb-match-info;
+            load-orb-image-a() => load-orb-image-a();
+            load-orb-image-b() => load-orb-image-b();
+            calculate-orb(img-a, img-b) => calculate-orb(img-a, img-b);
         }
     }
 }

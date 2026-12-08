@@ -1,6 +1,6 @@
 use crate::AppWindow;
 use kornia_image::{Image as KorniaImage, ImageSize};
-use kornia_imgproc::features::OrbDetector;
+use kornia_imgproc::features::{OrbDetector, OrbFeatures, OrbMatchConfig, match_orb_descriptors};
 use plotters::prelude::*;
 use slint::{Image, Rgba8Pixel, SharedPixelBuffer};
 use std::sync::mpsc::{self, Sender};
@@ -300,80 +300,166 @@ fn calculate_blp(input: PixelBuffer) -> Option<PixelBuffer> {
 
 use kornia_imgproc::draw::{draw_line, draw_polygon};
 
-fn calculate_orb(input: PixelBuffer) -> Option<PixelBuffer> {
-    let width = input.width();
-    let height = input.height();
-    if width < 32 || height < 32 {
-        return None;
-    }
+// Precomputed unit octagon offsets for radius = 4 (avoids trig per keypoint)
+const RING_OFFSETS: [(i64, i64); 8] = [
+    (4, 0),
+    (3, 3),
+    (0, 4),
+    (-3, 3),
+    (-4, 0),
+    (-3, -3),
+    (0, -4),
+    (3, -3),
+];
 
+fn rgba_to_gray_image(input: &PixelBuffer) -> Option<KorniaImage<u8, 1>> {
     let size = ImageSize {
-        width: width as usize,
-        height: height as usize,
+        width: input.width() as usize,
+        height: input.height() as usize,
     };
-
-    // 1. Convert RGBA input to 1-channel grayscale for ORB
     let gray: Vec<u8> = input
         .as_slice()
         .iter()
         .map(|p| ((77u32 * p.r as u32 + 150u32 * p.g as u32 + 29u32 * p.b as u32 + 128) >> 8) as u8)
         .collect();
+    KorniaImage::<u8, 1>::new(size, gray).ok()
+}
 
-    let gray_image = KorniaImage::<u8, 1>::new(size, gray).ok()?;
+fn copy_rgba_into_canvas(
+    src: &PixelBuffer,
+    dst: &mut [u8],
+    dst_width: usize,
+    offset_x: usize,
+) {
+    let src_w = src.width() as usize;
+    let src_h = src.height() as usize;
+    let src_pixels = src.as_slice();
 
-    let detector = OrbDetector {
-        n_keypoints: 800,
-        ..Default::default()
-    };
-    let features = detector.detect_and_extract_u8(&gray_image).ok()?;
-
-    // 2. Copy input RGBA pixels into a flat u8 Vec for KorniaImage<u8, 4>
-    let mut rgba_bytes = Vec::with_capacity((width * height * 4) as usize);
-    for p in input.as_slice() {
-        rgba_bytes.extend_from_slice(&[p.r, p.g, p.b, p.a]);
+    for y in 0..src_h {
+        let src_row = &src_pixels[y * src_w..(y + 1) * src_w];
+        let dst_row_start = (y * dst_width + offset_x) * 4;
+        for (x, p) in src_row.iter().enumerate() {
+            let idx = dst_row_start + x * 4;
+            dst[idx] = p.r;
+            dst[idx + 1] = p.g;
+            dst[idx + 2] = p.b;
+            dst[idx + 3] = p.a;
+        }
     }
+}
 
-    let mut draw_img = KorniaImage::<u8, 4>::new(size, rgba_bytes).ok()?;
-
+fn draw_orb_keypoints(
+    draw_img: &mut KorniaImage<u8, 4>,
+    features: &OrbFeatures,
+    offset_x: i64,
+) {
     let red = [255, 40, 40, 255];
     let yellow = [255, 230, 0, 255];
 
-    // Precomputed unit octagon offsets for radius = 4 (avoids trig per keypoint)
-    const RING_OFFSETS: [(i64, i64); 8] = [
-        (4, 0),
-        (3, 3),
-        (0, 4),
-        (-3, 3),
-        (-4, 0),
-        (-3, -3),
-        (0, -4),
-        (3, -3),
-    ];
-
-    // 3. Draw keypoints and orientations using kornia::imgproc::draw
     for (point, angle) in features
         .keypoints_xy
         .iter()
         .zip(features.orientations.iter())
     {
-        let x = point[0].round() as i64;
+        let x = point[0].round() as i64 + offset_x;
         let y = point[1].round() as i64;
 
-        // Build the ring vertices around (x, y) and draw with draw_polygon
         let ring: Vec<(i64, i64)> = RING_OFFSETS
             .iter()
             .map(|&(dx, dy)| (x + dx, y + dy))
             .collect();
-        draw_polygon(&mut draw_img, &ring, red, 1);
+        draw_polygon(draw_img, &ring, red, 1);
 
-        // Draw the orientation line
         let end_x = x + (angle.cos() * 11.0).round() as i64;
         let end_y = y + (angle.sin() * 11.0).round() as i64;
-        draw_line(&mut draw_img, (x, y), (end_x, end_y), yellow, 1);
+        draw_line(draw_img, (x, y), (end_x, end_y), yellow, 1);
+    }
+}
+
+fn calculate_orb(input_a: PixelBuffer, input_b: PixelBuffer) -> Option<(PixelBuffer, String)> {
+    let width_a = input_a.width();
+    let height_a = input_a.height();
+    let width_b = input_b.width();
+    let height_b = input_b.height();
+
+    if width_a < 32 || height_a < 32 || width_b < 32 || height_b < 32 {
+        return None;
     }
 
-    // 4. Write the drawn bytes back into a SharedPixelBuffer
-    let mut output = SharedPixelBuffer::<Rgba8Pixel>::new(width, height);
+    let gray_a = rgba_to_gray_image(&input_a)?;
+    let gray_b = rgba_to_gray_image(&input_b)?;
+
+    let detector = OrbDetector {
+        n_keypoints: 800,
+        ..Default::default()
+    };
+    let features_a = detector.detect_and_extract_u8(&gray_a).ok()?;
+    let features_b = detector.detect_and_extract_u8(&gray_b).ok()?;
+
+    let match_config = OrbMatchConfig {
+        nn_ratio: 0.75,
+        th_low: 64,
+        check_orientation: true,
+        ..Default::default()
+    };
+    let matches = match_orb_descriptors(
+        &features_a.orientations,
+        &features_a.descriptors,
+        &features_b.orientations,
+        &features_b.descriptors,
+        match_config,
+    );
+
+    const GAP: u32 = 16;
+    let out_width = width_a + GAP + width_b;
+    let out_height = height_a.max(height_b);
+    let out_size = ImageSize {
+        width: out_width as usize,
+        height: out_height as usize,
+    };
+
+    let mut rgba_bytes = vec![0u8; (out_width * out_height * 4) as usize];
+    for chunk in rgba_bytes.chunks_exact_mut(4) {
+        chunk[0] = 24;
+        chunk[1] = 24;
+        chunk[2] = 24;
+        chunk[3] = 255;
+    }
+
+    let offset_b_x = (width_a + GAP) as usize;
+    copy_rgba_into_canvas(&input_a, &mut rgba_bytes, out_width as usize, 0);
+    copy_rgba_into_canvas(&input_b, &mut rgba_bytes, out_width as usize, offset_b_x);
+
+    let mut draw_img = KorniaImage::<u8, 4>::new(out_size, rgba_bytes).ok()?;
+
+    draw_orb_keypoints(&mut draw_img, &features_a, 0);
+    draw_orb_keypoints(&mut draw_img, &features_b, offset_b_x as i64);
+
+    let match_line_color = [0, 255, 100, 255];
+    let match_ring_color = [0, 220, 255, 255];
+    for &(idx_a, idx_b) in &matches {
+        let pt_a = features_a.keypoints_xy[idx_a];
+        let pt_b = features_b.keypoints_xy[idx_b];
+
+        let ax = pt_a[0].round() as i64;
+        let ay = pt_a[1].round() as i64;
+        let bx = pt_b[0].round() as i64 + offset_b_x as i64;
+        let by = pt_b[1].round() as i64;
+
+        let ring_a: Vec<(i64, i64)> = RING_OFFSETS
+            .iter()
+            .map(|&(dx, dy)| (ax + dx, ay + dy))
+            .collect();
+        let ring_b: Vec<(i64, i64)> = RING_OFFSETS
+            .iter()
+            .map(|&(dx, dy)| (bx + dx, by + dy))
+            .collect();
+        draw_polygon(&mut draw_img, &ring_a, match_ring_color, 1);
+        draw_polygon(&mut draw_img, &ring_b, match_ring_color, 1);
+        draw_line(&mut draw_img, (ax, ay), (bx, by), match_line_color, 1);
+    }
+
+    let mut output = SharedPixelBuffer::<Rgba8Pixel>::new(out_width, out_height);
     let dst = output.make_mut_slice();
     for (dst_pixel, chunk) in dst.iter_mut().zip(draw_img.as_slice().chunks_exact(4)) {
         *dst_pixel = Rgba8Pixel {
@@ -384,11 +470,18 @@ fn calculate_orb(input: PixelBuffer) -> Option<PixelBuffer> {
         };
     }
 
-    Some(output)
+    let summary = format!(
+        "Keypoints A: {}, B: {} | Matches: {}",
+        features_a.len(),
+        features_b.len(),
+        matches.len()
+    );
+
+    Some((output, summary))
 }
 
 enum ImageJob {
-    Orb(PixelBuffer),
+    Orb(PixelBuffer, PixelBuffer),
     Blp(PixelBuffer),
     Histogram(PixelBuffer),
     KMeans {
@@ -413,10 +506,11 @@ impl ImgWorker {
                 // This loop runs for the lifetime of the worker.
                 while let Ok(job) = receiver.recv() {
                     match job {
-                        ImageJob::Orb(image) => {
-                            if let Some(result) = calculate_orb(image) {
+                        ImageJob::Orb(image_a, image_b) => {
+                            if let Some((result, info)) = calculate_orb(image_a, image_b) {
                                 let _ = ui.upgrade_in_event_loop(move |ui| {
                                     ui.set_orb_image(Image::from_rgba8(result));
+                                    ui.set_orb_match_info(info.into());
                                 });
                             }
                         }
@@ -457,8 +551,8 @@ impl ImgWorker {
         Self { sender }
     }
 
-    pub fn calculate_orb(&self, image: PixelBuffer) {
-        self.send(ImageJob::Orb(image));
+    pub fn calculate_orb(&self, image_a: PixelBuffer, image_b: PixelBuffer) {
+        self.send(ImageJob::Orb(image_a, image_b));
     }
 
     pub fn calculate_blp(&self, image: PixelBuffer) {
@@ -481,5 +575,66 @@ impl ImgWorker {
         if self.sender.send(job).is_err() {
             eprintln!("Image worker is no longer running");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn orb_rejects_too_small_images() {
+        let small = SharedPixelBuffer::<Rgba8Pixel>::new(16, 16);
+        let normal = SharedPixelBuffer::<Rgba8Pixel>::new(64, 64);
+        assert!(calculate_orb(small, normal).is_none());
+    }
+
+    #[test]
+    fn orb_matches_rotated_synthetic_image() {
+        let size = 128u32;
+        let mut buf_a = SharedPixelBuffer::<Rgba8Pixel>::new(size, size);
+        let pixels_a = buf_a.make_mut_slice();
+
+        // Create an asymmetric pattern of sharp squares/corners for ORB detection
+        for y in 0..size {
+            for x in 0..size {
+                let block = ((x / 12) * 7 + (y / 12) * 13) % 5 == 0
+                    || ((x + y) % 29 == 0 && x > 20 && x < 108 && y > 20 && y < 108);
+                let val = if block && x > 10 && x < 118 && y > 10 && y < 118 {
+                    240
+                } else {
+                    20
+                };
+                pixels_a[(y * size + x) as usize] = Rgba8Pixel {
+                    r: val,
+                    g: val,
+                    b: val,
+                    a: 255,
+                };
+            }
+        }
+
+        // Rotate 90 degrees clockwise: dst(size - 1 - y, x) = src(x, y)
+        let mut buf_b = SharedPixelBuffer::<Rgba8Pixel>::new(size, size);
+        let pixels_b = buf_b.make_mut_slice();
+        let src_a = buf_a.as_slice();
+        for y in 0..size {
+            for x in 0..size {
+                let dst_x = size - 1 - y;
+                let dst_y = x;
+                pixels_b[(dst_y * size + dst_x) as usize] = src_a[(y * size + x) as usize];
+            }
+        }
+
+        let (out_buf, summary) = calculate_orb(buf_a, buf_b).expect("ORB comparison should succeed");
+        assert_eq!(out_buf.width(), size * 2 + 16);
+        assert_eq!(out_buf.height(), size);
+
+        let matches_count: usize = summary
+            .split("Matches: ")
+            .nth(1)
+            .and_then(|s| s.parse().ok())
+            .expect("Summary should contain match count");
+        assert!(matches_count > 0, "Expected > 0 matches, got: {summary}");
     }
 }

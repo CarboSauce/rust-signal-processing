@@ -278,26 +278,45 @@ struct Args {
     paths: Vec<PathBuf>,
 }
 
+fn open_file_with_dialogs(on_loaded: impl FnOnce(slint::Image)) {
+    match open_file() {
+        Ok(val) => on_loaded(val),
+        Err(ErrorOpening(err)) => {
+            let dialog = ErrorDialog::new().unwrap();
+            dialog.set_error_text(err.into());
+            dialog.show().unwrap();
+        }
+        Err(LoadingError::Canceled) => {
+            let dialog = CanceledDialog::new().unwrap();
+            dialog.show().unwrap();
+        }
+    }
+}
+
 fn run_gui() -> Result<(), Box<dyn Error>> {
     let ui = AppWindow::new()?;
     let ui_handle = ui.as_weak();
     ui.on_file_open(move || {
-        let img = open_file();
-        match img {
-            Ok(val) => {
-                let ui = ui_handle.unwrap();
-                ui.set_original_image(val);
-            }
-            Err(ErrorOpening(err)) => {
-                let dialog = ErrorDialog::new().unwrap();
-                dialog.set_error_text(err.into());
-                dialog.show().unwrap();
-            }
-            Err(LoadingError::Canceled) => {
-                let dialog = CanceledDialog::new().unwrap();
-                dialog.show().unwrap();
-            }
-        }
+        let ui_handle = ui_handle.clone();
+        open_file_with_dialogs(move |val| {
+            ui_handle.unwrap().set_original_image(val);
+        });
+    });
+
+    let ui_handle_a = ui.as_weak();
+    ui.on_load_orb_image_a(move || {
+        let ui_handle = ui_handle_a.clone();
+        open_file_with_dialogs(move |val| {
+            ui_handle.unwrap().set_orb_image_a(val);
+        });
+    });
+
+    let ui_handle_b = ui.as_weak();
+    ui.on_load_orb_image_b(move || {
+        let ui_handle = ui_handle_b.clone();
+        open_file_with_dialogs(move |val| {
+            ui_handle.unwrap().set_orb_image_b(val);
+        });
     });
 
     let ui_handle = ui.as_weak();
@@ -336,9 +355,9 @@ fn run_gui() -> Result<(), Box<dyn Error>> {
     });
 
     let orb_worker = worker.clone();
-    ui.on_calculate_orb(move |img| {
-        if let Some(buffer) = img.to_rgba8() {
-            orb_worker.calculate_orb(buffer);
+    ui.on_calculate_orb(move |img_a, img_b| {
+        if let (Some(buf_a), Some(buf_b)) = (img_a.to_rgba8(), img_b.to_rgba8()) {
+            orb_worker.calculate_orb(buf_a, buf_b);
         }
     });
 
